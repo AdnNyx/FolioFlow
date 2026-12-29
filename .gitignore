@@ -1,0 +1,14 @@
+node_modules/
+.pnpm-store/
+.next/
+dist/
+.turbo/
+.env
+.env.local
+services/workers/**/.venv/
+__pycache__/
+*.pyc
+services/api/bin/
+infra/terraform/.terraform/
+*.tfstate
+*.tfstate.*

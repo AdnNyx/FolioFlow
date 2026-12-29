@@ -1,0 +1,471 @@
+openapi: 3.1.0
+info:
+  title: PDF SaaS Control Plane API
+  version: 1.0.0
+  description: |
+    Kontrak API v1 untuk Control Plane (Go Fiber/Gin) platform pemrosesan PDF SaaS hibrida.
+    Seluruh pemrosesan biner melewati presigned URL S3/R2 regional agar file tidak pernah
+    masuk ke RAM API Gateway.
+servers:
+  - url: http://localhost:8080
+    description: Local Development
+  - url: https://api.example.com
+    description: Production (Control Plane)
+
+tags:
+  - name: System
+  - name: Entitlements
+  - name: Jobs
+  - name: Workflows
+  - name: Signatures
+  - name: Billing
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health check Control Plane
+      responses:
+        "200":
+          description: Layanan sehat
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service]
+                properties:
+                  status: { type: string, example: ok }
+                  service: { type: string, example: control-plane }
+
+  /api/v1/entitlements/{plan}:
+    get:
+      tags: [Entitlements]
+      summary: Ambil kebijakan default untuk sebuah tier paket
+      parameters:
+        - name: plan
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/PlanTier"
+      responses:
+        "200":
+          description: Kebijakan entitlement paket
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntitlementPolicy"
+
+  /api/v1/me/entitlements:
+    get:
+      tags: [Entitlements]
+      summary: Ambil kebijakan entitlement aktif milik pengguna yang sedang login
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Kebijakan aktif pengguna
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntitlementPolicy"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/uploads/presign:
+    post:
+      tags: [Jobs]
+      summary: Buat presigned URL upload ke S3/R2 regional
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [filename, contentType, sizeBytes, region]
+              properties:
+                filename: { type: string, example: "laporan.pdf" }
+                contentType: { type: string, example: "application/pdf" }
+                sizeBytes: { type: integer, format: int64, minimum: 1 }
+                region:
+                  $ref: "#/components/schemas/Region"
+      responses:
+        "200":
+          description: URL upload berumur pendek
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uploadUrl, objectKey, region, expiresInSeconds]
+                properties:
+                  uploadUrl: { type: string, format: uri }
+                  objectKey: { type: string }
+                  region: { $ref: "#/components/schemas/Region" }
+                  expiresInSeconds: { type: integer, example: 900 }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/jobs:
+    post:
+      tags: [Jobs]
+      summary: Buat job pemrosesan dokumen dan masukkan ke antrean Redis
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateJobRequest"
+      responses:
+        "202":
+          description: Job berhasil diterima ke antrean
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          description: Batas kuota harian atau konkurensi FUP terlampaui
+
+  /api/v1/jobs/{jobId}:
+    get:
+      tags: [Jobs]
+      summary: Cek status job pemrosesan
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Detail status job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/jobs/{jobId}/download:
+    get:
+      tags: [Jobs]
+      summary: Ambil presigned URL unduh hasil pemrosesan
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: URL unduh berumur pendek
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [downloadUrl, expiresInSeconds]
+                properties:
+                  downloadUrl: { type: string, format: uri }
+                  expiresInSeconds: { type: integer, example: 900 }
+        "410":
+          description: File sudah kedaluwarsa (auto-delete 1-2 jam)
+
+  /api/v1/workflows:
+    get:
+      tags: [Workflows]
+      summary: Daftar workflow milik pengguna
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Daftar definisi workflow
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WorkflowResponse"
+    post:
+      tags: [Workflows]
+      summary: Buat workflow DAG JSON (khusus Premium & Business)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkflowDefinition"
+      responses:
+        "201":
+          description: Workflow dibuat
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/workflows/{workflowId}/run:
+    post:
+      tags: [Workflows]
+      summary: Jalankan workflow berantai pada region yang sama
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: workflowId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [inputObjectKey]
+              properties:
+                inputObjectKey: { type: string }
+      responses:
+        "202":
+          description: Eksekusi workflow dijadwalkan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobResponse"
+
+  /api/v1/signatures/audit:
+    post:
+      tags: [Signatures]
+      summary: Catat audit log tanda tangan (ADR-0001 visual e-sign + SHA-256)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSignatureAuditRequest"
+      responses:
+        "201":
+          description: Audit log tersimpan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignatureAuditLog"
+
+  /api/v1/signatures/audit/{jobId}:
+    get:
+      tags: [Signatures]
+      summary: Ambil audit log tanda tangan berdasarkan jobId
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Daftar audit log tanda tangan
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SignatureAuditLog"
+
+  /api/v1/webhooks/billing:
+    post:
+      tags: [Billing]
+      summary: Webhook sinkronisasi langganan dari penyedia pembayaran
+      responses:
+        "200":
+          description: Webhook diterima
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    BadRequest:
+      description: Permintaan tidak valid
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Unauthorized:
+      description: Autentikasi diperlukan
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Forbidden:
+      description: Fitur tidak tersedia pada tier paket aktif
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    NotFound:
+      description: Sumber daya tidak ditemukan
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  schemas:
+    PlanTier:
+      type: string
+      enum: [free, premium, business]
+
+    Region:
+      type: string
+      enum: [ap-southeast, eu-central, us-east]
+
+    PdfTool:
+      type: string
+      enum:
+        - merge_pdf
+        - split_pdf
+        - rotate_pdf
+        - organize_pdf
+        - jpg_to_pdf
+        - watermark_pdf
+        - edit_pdf
+        - protect_pdf
+        - unlock_pdf
+        - compress_pdf
+        - pdf_to_jpg
+        - pdf_to_pdfa
+        - html_to_pdf
+        - sign_pdf
+        - word_to_pdf
+        - ppt_to_pdf
+        - excel_to_pdf
+        - pdf_to_word
+        - pdf_to_ppt
+        - pdf_to_excel
+
+    EntitlementPolicy:
+      type: object
+      required:
+        - plan
+        - maxFileSizeMB
+        - maxBatchFiles
+        - maxConcurrentJobs
+        - allowWorkflows
+        - allowRegionSelection
+        - allowAdFree
+        - allowSSO
+      properties:
+        plan: { $ref: "#/components/schemas/PlanTier" }
+        maxFileSizeMB: { type: integer }
+        maxDailyDocs: { type: ["integer", "null"] }
+        maxBatchFiles: { type: integer }
+        maxConcurrentJobs: { type: integer }
+        allowWorkflows: { type: boolean }
+        allowRegionSelection: { type: boolean }
+        allowAdFree: { type: boolean }
+        allowSSO: { type: boolean }
+
+    CreateJobRequest:
+      type: object
+      required: [tool, region, inputObjectKey, inputSizeBytes]
+      properties:
+        tool: { $ref: "#/components/schemas/PdfTool" }
+        region: { $ref: "#/components/schemas/Region" }
+        inputObjectKey: { type: string }
+        inputSizeBytes: { type: integer, format: int64, minimum: 1 }
+        params:
+          type: object
+          additionalProperties: true
+          description: Parameter alat (jangan pernah menyertakan password di log!)
+
+    JobResponse:
+      type: object
+      required: [id, tool, executionTier, status, region, expiresAt, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        tool: { $ref: "#/components/schemas/PdfTool" }
+        executionTier: { type: string, enum: [client_wasm, fast_queue, heavy_queue] }
+        status: { type: string, enum: [queued, processing, completed, failed, expired] }
+        region: { $ref: "#/components/schemas/Region" }
+        errorCode: { type: ["string", "null"] }
+        errorMessage: { type: ["string", "null"] }
+        expiresAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: ["string", "null"], format: date-time }
+
+    WorkflowStep:
+      type: object
+      required: [id, tool]
+      properties:
+        id: { type: string, example: "s1" }
+        tool: { $ref: "#/components/schemas/PdfTool" }
+        needs:
+          type: array
+          items: { type: string }
+        params:
+          type: object
+          additionalProperties: true
+
+    WorkflowDefinition:
+      type: object
+      required: [name, region, steps]
+      properties:
+        name: { type: string, example: "laporan-bulanan" }
+        region: { $ref: "#/components/schemas/Region" }
+        steps:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/WorkflowStep" }
+
+    WorkflowResponse:
+      allOf:
+        - $ref: "#/components/schemas/WorkflowDefinition"
+        - type: object
+          required: [id, isActive, createdAt]
+          properties:
+            id: { type: string, format: uuid }
+            isActive: { type: boolean }
+            createdAt: { type: string, format: date-time }
+
+    CreateSignatureAuditRequest:
+      type: object
+      required: [jobId, documentSha256, signerEmail, signatureLevel]
+      properties:
+        jobId: { type: string, format: uuid }
+        documentSha256: { type: string, minLength: 64, maxLength: 64 }
+        signerEmail: { type: string, format: email }
+        signatureLevel: { type: string, enum: [visual_esign, pades_ca] }
+        metadata:
+          type: object
+          additionalProperties: true
+
+    SignatureAuditLog:
+      type: object
+      required: [id, jobId, documentSha256, signerEmail, signatureLevel, signedAt]
+      properties:
+        id: { type: string, format: uuid }
+        jobId: { type: string, format: uuid }
+        documentSha256: { type: string }
+        signerEmail: { type: string, format: email }
+        signatureLevel: { type: string, enum: [visual_esign, pades_ca] }
+        signedAt: { type: string, format: date-time }
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
